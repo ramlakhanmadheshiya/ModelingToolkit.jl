@@ -873,6 +873,38 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     return newbuf
 end
 
+# Tuple setters read by position. Array setters pair values by iteration.
+parameter_update_pairs(idxs::Tuple, vals) = ((idxs[i], vals[i]) for i in eachindex(idxs))
+parameter_update_pairs(idxs::AbstractArray, vals) = zip(idxs, vals)
+
+function check_scalar_bigfloat_updates(indp::AbstractSystem, oldbuf::MTKParameters, updates)
+    for (position, (idx, val)) in enumerate(updates)
+        val isa BigFloat && idx.idx isa Tuple{Int, Int} || continue
+        portion = idx.portion
+        buffers = if portion isa SciMLStructures.Constants
+            oldbuf.constant
+        elseif portion isa SciMLStructures.Discrete
+            oldbuf.discrete
+        else
+            continue
+        end
+        T = eltype(buffers[first(idx.idx)])
+        T <: Union{Float16, Float32, Float64} || continue
+        isequal(convert(T, val), val) && continue
+
+        # A later write to the same scalar slot determines the final value.
+        overwritten = any(Iterators.drop(updates, position)) do (later, _)
+            return typeof(later.portion) === typeof(portion) && isequal(later.idx, idx.idx)
+        end
+        overwritten && continue
+        ic = get_index_cache(indp)
+        ic isa IndexCache || continue
+        get_buffer_template(ic, idx).type === Real || continue
+        throw(InexactError(:setp_oop, T, val))
+    end
+    return nothing
+end
+
 # For type-inference when using `SII.setp_oop`
 @generated function _remake_buffer(
         indp, oldbuf::MTKParameters{T, I, D, C, N, H},
@@ -950,7 +982,18 @@ end
         bufT
     end
 
+    check_bigfloat = indp <: AbstractSystem &&
+        (vals <: AbstractArray ? eltype(vals) === BigFloat : any(T -> BigFloat <: T, fieldtypes(vals)))
+    cache_updates = check_bigfloat && !(idxs <: Union{Array, Tuple} && vals <: Union{Array, Tuple})
     expr = quote
+        if $check_bigfloat
+            updates = $parameter_update_pairs(idxs, vals)
+            if $cache_updates
+                # Collect by iteration to reuse validated values from arrays with custom indexing.
+                updates = collect(Iterators.filter(Returns(true), updates))
+            end
+            $check_scalar_bigfloat_updates(indp, oldbuf, updates)
+        end
         tunables = $similar(oldbuf.tunable, $tunablesT)
         copyto!(tunables, oldbuf.tunable)
         initials = $similar(oldbuf.initials, $initialsT)
@@ -1005,10 +1048,11 @@ end
             tunables, initials, discretes, constants, nonnumerics, caches
         )
     end
-    if idxs <: AbstractArray
+    if idxs <: AbstractArray || cache_updates
+        writes = cache_updates ? :updates : :(zip(idxs, vals))
         push!(
             expr.args, :(
-                for (idx, val) in zip(idxs, vals)
+                for (idx, val) in $writes
                     $setindex!(newbuf, val, idx)
                 end
             )

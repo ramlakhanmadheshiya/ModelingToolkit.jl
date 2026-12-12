@@ -7,6 +7,7 @@ using BlockArrays: BlockedArray, BlockedVector, Block
 using OrdinaryDiffEq
 using DiffEqBase
 using ForwardDiff
+using OffsetArrays: OffsetArray
 using Test
 
 @discretes c(t)
@@ -143,6 +144,61 @@ end
     vals = (Float16(1.0), ForwardDiff.Dual{Nothing, Float16, 0}[1.0, 2.0, 3.0])
     setter = setsym_oop(prob, idxs)
     @test_nowarn @inferred setter(prob, vals)
+end
+
+@testset "Out-of-place scalar Real updates reject lossy BigFloat conversion" begin
+    mutable struct SampledBigFloatVector <: AbstractVector{BigFloat}
+        reads::Int
+        replacement::BigFloat
+    end
+    Base.size(::SampledBigFloatVector) = (1,)
+    function Base.getindex(v::SampledBigFloatVector, i::Int)
+        @boundscheck checkbounds(v, i)
+        v.reads += 1
+        return v.reads == 1 ? big"0.5" : v.replacement
+    end
+
+    @parameters r::Real [tunable = false] s::Real [tunable = false]
+    @parameters wide::BigFloat [tunable = false] typed::Float64 [tunable = false]
+    @discretes q(t)::Real
+    @variables x(t)
+    event = ModelingToolkitBase.SymbolicContinuousCallback(
+        [x ~ 0] => [q ~ 0]; discrete_parameters = [q]
+    )
+    @named sys = System(
+        [D(x) ~ r + s + wide + typed + q], t, [x], [r, s, wide, typed, q];
+        continuous_events = [event]
+    )
+    sys = complete(sys)
+    ps = MTKParameters(
+        sys, Dict{Any, Any}(r => 1.0, s => 0.5, wide => big"2.25", typed => 1.0, q => 1.0);
+        floatT = Float64
+    )
+    replacement = big"1.00000000000000000001"
+    for sym in (r, q)
+        setter = setp_oop(sys, sym)
+        getter = getp(sys, sym)
+        @test_throws InexactError setter(ps, replacement)
+        @test getter(setter(ps, big"0.5")) === 0.5
+        @test getter(setter(ps, BigInt(2))) === 2.0
+        @test getter(ps) === 1.0
+    end
+    batch = setp_oop(sys, (r, r))
+    @test_throws InexactError batch(ps, (4.0, replacement))
+    @test getp(sys, (r, s))(batch(ps, (replacement, 4.0))) === (4.0, 0.5)
+    tuple_setter = setp_oop(sys, (r,))
+    @test getp(sys, r)(tuple_setter(ps, OffsetArray([replacement, big"0.5"], 0:1))) === 0.5
+    @test_throws InexactError tuple_setter(ps, OffsetArray([big"0.5", replacement], 0:1))
+    vector_setter = setp_oop(sys, [r])
+    @test getp(sys, r)(vector_setter(ps, OffsetArray([big"0.5", replacement], 0:1))) === 0.5
+    @test_throws InexactError vector_setter(ps, OffsetArray([replacement, big"0.5"], 0:1))
+    for indices in ((r,), [r])
+        values = SampledBigFloatVector(0, replacement)
+        @test getp(sys, r)(setp_oop(sys, indices)(ps, values)) === 0.5
+        @test values.reads == 1
+    end
+    @test getp(sys, typed)(setp_oop(sys, typed)(ps, replacement)) === 1.0
+    @test getp(sys, r)(remake_buffer(nothing, ps, (parameter_index(sys, r),), (replacement,))) === 1.0
 end
 
 ps = MTKParameters(sys, ivs)
